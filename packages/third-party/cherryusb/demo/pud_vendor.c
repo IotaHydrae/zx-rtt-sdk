@@ -76,7 +76,14 @@ int adb_winusb_register(void); /* packages/third-party/adbd/core/adbcherryusb.c 
 #endif
 
 static const uint8_t pud_descriptor[] = {
-    USB_DEVICE_DESCRIPTOR_INIT(USB_2_0, 0x00, 0x00, 0x00, USBD_VID, USBD_PID, 0x0200, 0x01),
+    USB_SIZEOF_DEVICE_DESC, USB_DESCRIPTOR_TYPE_DEVICE,
+    WBVAL(USB_2_0),
+    0x00, 0x00, 0x00, /* Class, subclass and protocol are set per interface. */
+    USB_CTRL_EP_MPS,
+    WBVAL(USBD_VID), WBVAL(USBD_PID), WBVAL(0x0200),
+    USB_STRING_MFC_INDEX, USB_STRING_PRODUCT_INDEX,
+    0x00, /* No serial-number string. */
+    0x01, /* One configuration. */
     #if defined(ZX_LOCAL_USB_FLASH) && defined(ZX_ADB_COMPOSITE)
     USB_CONFIG_DESCRIPTOR_INIT(USB_CONFIG_SIZE, 0x03, 0x01, USB_CONFIG_BUS_POWERED, USBD_MAX_POWER),
     #elif defined(ZX_LOCAL_USB_FLASH) || defined(ZX_ADB_COMPOSITE)
@@ -125,6 +132,7 @@ static const uint8_t pud_descriptor[] = {
     0x18, USB_DESCRIPTOR_TYPE_STRING,
     'P', 0x00, 'U', 0x00, 'D', 0x00, ' ', 0x00, 'D', 0x00,
     'i', 0x00, 's', 0x00, 'p', 0x00, 'l', 0x00, 'a', 0x00, 'y', 0x00,
+    0x00, /* End of the CherryUSB descriptor table. */
 };
 
 /* The answer buffer the EP2 response is staged into. */
