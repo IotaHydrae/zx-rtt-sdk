@@ -111,4 +111,11 @@ struct pud_caps {
 /* EP1 transfer limit, header included.  Sized to the receive buffer. */
 #define PUD_FRAME_MAX 65536
 
+#if defined(ZX_WIDGETS_DEMO) && defined(LPKG_CHERRYUSB_DEVICE_PUD)
+#include <stdbool.h>
+
+/* False when the controller rejected the read and the task should retry. */
+bool pud_ep1_resume(void);
+#endif
+
 #endif /* __PUD_VENDOR_H */

@@ -18,6 +18,8 @@
  * port's fbdev_flush().
  */
 #include <rtthread.h>
+#include <rthw.h>
+#include <stdbool.h>
 #include <aic_core.h>
 #include "zx_fb.h"
 #include "mpp_fb.h"
@@ -32,6 +34,9 @@ void zxring_puts(const char *s);
 /* (65536 - 12 - 16) / 3 + 1, the same bound the RP2350 build uses: one band
  * can hold this many decoded pixels, which is what a band-sized rect needs. */
 #define ZX_BAND_MAX_PIXELS 21837
+#define ZX_BAND_SLOTS 2
+#define ZX_DISP_WAKE 1u
+#define ZX_EP1_RETRY_MS 5
 /* A band's *compressed* payload must fit one EP1 transfer: frame_max
  * minus the 12-byte header.  Uncompressed output is the bound above. */
 /*
@@ -54,8 +59,14 @@ struct zx_band {
     rt_uint8_t payload[ZX_BAND_MAX_PAYLOAD];
 };
 
-static struct zx_band zx_band;
-static volatile int zx_band_ready;
+static struct zx_band zx_bands[ZX_BAND_SLOTS];
+/* The USB IRQ advances the write index. Only the display task advances the
+ * read index. The count includes the slot being decoded. */
+static unsigned int zx_band_write;
+static unsigned int zx_band_read;
+static volatile unsigned int zx_bands_used;
+static volatile bool zx_disp_running;
+static struct rt_event zx_disp_event;
 static struct rt_thread zx_disp_thread;
 static char zx_disp_stack[8192];
 
@@ -333,53 +344,71 @@ static void zx_disp_task(void *arg)
     else
         zxring_puts("[zxdisp] bootlogo failed\n");
 
-    for (;;) {
-        if (zx_band_ready) {
-            rt_uint16_t xs, ys, xe, ye;
-            rt_uint32_t len;
-#if PUD_DISP_DECODER_TYPE != PUD_DECODER_JPEG
-            size_t got;
-#endif
+    zx_disp_running = true;
 
-            /* Keep the single slot occupied while decoding; this bounds the
-             * callback work and avoids copying the receive slot onto the task
-             * stack. */
-            xs = zx_band.xs;
-            ys = zx_band.ys;
-            xe = zx_band.xe;
-            ye = zx_band.ye;
-            len = zx_band.len;
+    for (;;) {
+        rt_int32_t timeout = RT_WAITING_FOREVER;
+        const struct zx_band *band;
+        rt_base_t level;
+
+#ifdef LPKG_CHERRYUSB_DEVICE_PUD
+        if (!pud_ep1_resume())
+            timeout = rt_tick_from_millisecond(ZX_EP1_RETRY_MS);
+#endif
+        /* Two submissions can share one wake event. Drain the FIFO before waiting. */
+        if (!zx_bands_used) {
+            rt_event_recv(&zx_disp_event, ZX_DISP_WAKE,
+                          RT_EVENT_FLAG_OR | RT_EVENT_FLAG_CLEAR, timeout, RT_NULL);
+            continue;
+        }
+
+        band = &zx_bands[zx_band_read];
 
 #if PUD_DISP_DECODER_TYPE == PUD_DECODER_JPEG
-            if (xs == 0 && ys == 0 && xe == zx_fb_info.height - 1 &&
-                ye == zx_fb_info.width - 1 && zx_jpeg_decode(zx_band.payload, len) == 0) {
-                zx_disp_drawn++;
-            } else {
-                zx_disp_decode_failed++;
-                zxring_puts("[zxdisp] jpeg decode failed\n");
-            }
-#else
-            got = rgb565_qoi_decompress(zx_band.payload, len, zx_fb_buf,
-                                        ZX_BAND_MAX_PIXELS);
-            if (got == (size_t)(xe - xs + 1) *
-                         (size_t)(ye - ys + 1)) {
-                zx_fb_blit(xs, ys, xe, ye, zx_fb_buf);
-                zx_disp_drawn++;
-            } else {
-                zx_disp_decode_failed++;
-                zxring_puts("[zxdisp] qoi decode failed\n");
-            }
-#endif
-            zx_band_ready = 0;
+        if (band->xs == 0 && band->ys == 0 &&
+            band->xe == zx_fb_info.height - 1 && band->ye == zx_fb_info.width - 1 &&
+            zx_jpeg_decode(band->payload, band->len) == 0) {
+            zx_disp_drawn++;
+        } else {
+            zx_disp_decode_failed++;
+            zxring_puts("[zxdisp] jpeg decode failed\n");
         }
-        rt_thread_mdelay(5);
+#else
+        size_t got = rgb565_qoi_decompress(band->payload, band->len, zx_fb_buf,
+                                          ZX_BAND_MAX_PIXELS);
+
+        if (got == (size_t)(band->xe - band->xs + 1) * (band->ye - band->ys + 1)) {
+            zx_fb_blit(band->xs, band->ys, band->xe, band->ye, zx_fb_buf);
+            zx_disp_drawn++;
+        } else {
+            zx_disp_decode_failed++;
+            zxring_puts("[zxdisp] qoi decode failed\n");
+        }
+#endif
+
+        /* Keep the slot owned by the task until it has finished using it. */
+        level = rt_hw_interrupt_disable();
+        zx_band_read = (zx_band_read + 1) % ZX_BAND_SLOTS;
+        zx_bands_used--;
+        rt_hw_interrupt_enable(level);
     }
+}
+
+bool zx_pud_disp_slot_available(void)
+{
+    return zx_disp_running && zx_bands_used < ZX_BAND_SLOTS;
+}
+
+void zx_pud_disp_wake(void)
+{
+    rt_event_send(&zx_disp_event, ZX_DISP_WAKE);
 }
 
 /* Called from the EP1 completion callback: copy and hand over, nothing else. */
 void zx_pud_disp_submit(rt_uint16_t xs, rt_uint16_t ys, rt_uint16_t xe,
                         rt_uint16_t ye, const rt_uint8_t *payload, rt_uint32_t len)
 {
+    struct zx_band *band = &zx_bands[zx_band_write];
 #if PUD_DISP_DECODER_TYPE != PUD_DECODER_JPEG
     rt_uint32_t width;
     rt_uint32_t height;
@@ -405,15 +434,20 @@ void zx_pud_disp_submit(rt_uint16_t xs, rt_uint16_t ys, rt_uint16_t xe,
         return;
     }
 #endif
-    if (zx_band_ready || len > sizeof(zx_band.payload)) {
+    if (!zx_pud_disp_slot_available() || len > sizeof(band->payload)) {
         zx_disp_dropped++;
         return;
     }
-    zx_band.xs = xs; zx_band.ys = ys; zx_band.xe = xe; zx_band.ye = ye;
-    zx_band.len = len;
-    rt_memcpy(zx_band.payload, payload, len);
-    zx_band_ready = 1;
+    band->xs = xs;
+    band->ys = ys;
+    band->xe = xe;
+    band->ye = ye;
+    band->len = len;
+    rt_memcpy(band->payload, payload, len);
+    zx_band_write = (zx_band_write + 1) % ZX_BAND_SLOTS;
+    zx_bands_used++;
     zx_disp_submitted++;
+    zx_pud_disp_wake();
 }
 
 static int zx_disp_stats(int argc, char **argv)
@@ -436,9 +470,16 @@ static int zx_pud_disp_init(void)
         zxring_puts("[zxdisp] framebuffer open failed\n");
         return -1;
     }
+    err = rt_event_init(&zx_disp_event, "zxdisp", RT_IPC_FLAG_FIFO);
+    if (err != RT_EOK) {
+        zxring_puts("[zxdisp] wake event init failed\n");
+        return err;
+    }
+
     err = rt_thread_init(&zx_disp_thread, "zxdisp", zx_disp_task, RT_NULL,
                          zx_disp_stack, sizeof(zx_disp_stack), 21, 10);
     if (err != RT_EOK) {
+        rt_event_detach(&zx_disp_event);
         rt_snprintf(msg, sizeof(msg), "[zxdisp] thread init failed: %d\n", err);
         zxring_puts(msg);
         return -1;
@@ -446,6 +487,6 @@ static int zx_pud_disp_init(void)
     err = rt_thread_startup(&zx_disp_thread);
     rt_snprintf(msg, sizeof(msg), "[zxdisp] started (startup=%d)\n", err);
     zxring_puts(msg);
-    return 0;
+    return err;
 }
 INIT_APP_EXPORT(zx_pud_disp_init);

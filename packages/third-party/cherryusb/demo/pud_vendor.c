@@ -29,6 +29,10 @@ int zx_usb_flash_init(void);   /* application/os/widgets/zx_usb_flash.c */
 #endif
 /* Display path, implemented in the widgets application when enabled. */
 #ifdef ZX_WIDGETS_DEMO
+#include <rthw.h>
+
+bool zx_pud_disp_slot_available(void);
+void zx_pud_disp_wake(void);
 void zx_pud_disp_submit(uint16_t xs, uint16_t ys, uint16_t xe, uint16_t ye,
                         const uint8_t *payload, uint32_t len);
 #endif
@@ -250,16 +254,8 @@ static void pud_ep2_in(uint8_t ep, uint32_t nbytes)
 }
 
 /*
- * Image stream, receive half.
- *
- * For the throughput measurement the device must never be the limit: accept
- * whatever arrives and re-arm at once, and print nothing -- a log line inside
- * this callback perturbs the very number being measured.  The host knows how
- * many bytes it sent and how long it took, so it computes the rate.
- *
- * Protocol v2 carries the rectangle in the first 12 bytes of the transfer
- * rather than in a prior control request, so a sink does not even have to
- * parse them to be useful.
+ * Display builds leave EP1 unarmed while both display slots are occupied.
+ * The USB host retries the next OUT transfer until a slot is free.
  */
 #define PUD_EP1_BUF_SIZE PUD_FRAME_MAX
 
@@ -282,9 +278,65 @@ volatile uint32_t pud_ep1_transfers;
 volatile uint32_t pud_ep1_frames;
 volatile uint32_t pud_ep1_bad;
 
+#ifdef ZX_WIDGETS_DEMO
+enum pud_ep1_state {
+    PUD_EP1_UNCONFIGURED,
+    PUD_EP1_IDLE,
+    PUD_EP1_ARMED,
+};
+
+static enum pud_ep1_state ep1_state;
+#endif
+
+/* Called from the USB callback or with interrupts disabled on this CPU. */
+static bool pud_ep1_arm(void)
+{
+#ifdef ZX_WIDGETS_DEMO
+    if (ep1_state != PUD_EP1_IDLE || !zx_pud_disp_slot_available())
+        return true;
+
+    if (usbd_ep_start_read(PUD_EP1_OUT_ADDR, ep1_read_buffer,
+                           sizeof(ep1_read_buffer)) != 0)
+        return false;
+
+    ep1_state = PUD_EP1_ARMED;
+    return true;
+#else
+    return usbd_ep_start_read(PUD_EP1_OUT_ADDR, ep1_read_buffer,
+                              sizeof(ep1_read_buffer)) == 0;
+#endif
+}
+
+static void pud_ep1_arm_from_usb(void)
+{
+#ifdef ZX_WIDGETS_DEMO
+    if (!pud_ep1_arm())
+        zx_pud_disp_wake();
+#else
+    pud_ep1_arm();
+#endif
+}
+
+#ifdef ZX_WIDGETS_DEMO
+bool pud_ep1_resume(void)
+{
+    rt_base_t level = rt_hw_interrupt_disable();
+    bool pending_receive = pud_ep1_arm();
+
+    rt_hw_interrupt_enable(level);
+    return pending_receive;
+}
+#endif
+
 static void pud_ep1_out(uint8_t ep, uint32_t nbytes)
 {
     (void)ep;
+
+#ifdef ZX_WIDGETS_DEMO
+    if (ep1_state != PUD_EP1_ARMED)
+        return;
+    ep1_state = PUD_EP1_IDLE;
+#endif
 
     pud_ep1_bytes += nbytes;
     pud_ep1_transfers++;
@@ -322,7 +374,7 @@ static void pud_ep1_out(uint8_t ep, uint32_t nbytes)
         pud_ep1_bad++;
     }
 
-    usbd_ep_start_read(PUD_EP1_OUT_ADDR, ep1_read_buffer, sizeof(ep1_read_buffer));
+    pud_ep1_arm_from_usb();
 }
 
 /*
@@ -334,8 +386,17 @@ static void pud_notify(uint8_t event, void *arg)
     (void)arg;
 
     if (event == USBD_EVENT_CONFIGURED) {
-        usbd_ep_start_read(PUD_EP1_OUT_ADDR, ep1_read_buffer, sizeof(ep1_read_buffer));
+#ifdef ZX_WIDGETS_DEMO
+        if (ep1_state == PUD_EP1_UNCONFIGURED)
+            ep1_state = PUD_EP1_IDLE;
+#endif
+        pud_ep1_arm_from_usb();
     }
+#ifdef ZX_WIDGETS_DEMO
+    else if (event == USBD_EVENT_RESET || event == USBD_EVENT_DISCONNECTED) {
+        ep1_state = PUD_EP1_UNCONFIGURED;
+    }
+#endif
 }
 
 struct usbd_endpoint pud_ep1_out_ep = {
